@@ -9,6 +9,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from pathlib import Path
+import logging
+
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
 
 from validators.url_validator import validate_url
 from services.downloader import download_video, check_ffmpeg

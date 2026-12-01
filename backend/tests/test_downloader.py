@@ -19,6 +19,11 @@ from services.downloader import (
     classify_youtube_error,
     _get_base_ydl_opts,
     _get_js_runtimes,
+    _get_impersonate_target,
+    _YtDlpLogger,
+    PRIMARY_PLAYER_CLIENTS,
+    FALLBACK_PLAYER_CLIENTS,
+    DEFAULT_REMOTE_COMPONENTS,
     safe_filename,
     extract_video_id,
     download_video,
@@ -100,28 +105,63 @@ class TestDownloaderClassification(unittest.TestCase):
         res = classify_youtube_error(err)
         self.assertIn("size limit", res.lower())
 
+    def test_player_response_failure_and_ip_block(self):
+        err1 = Exception("ERROR: [youtube] dQw4w9WgXcQ: Failed to extract any player response")
+        res1 = classify_youtube_error(err1)
+        self.assertIn("playable response", res1.lower())
+        self.assertNotIn("private", res1.lower())
+
+        err2 = Exception("All player responses are invalid. Your IP is likely being blocked by Youtube")
+        res2 = classify_youtube_error(err2)
+        self.assertIn("blocked", res2.lower())
+        self.assertNotIn("private", res2.lower())
+
+    def test_warnings_prioritize_underlying_cause(self):
+        err = Exception("ERROR: [youtube] dQw4w9WgXcQ: Failed to extract any player response")
+        warnings = ["[youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot."]
+        res = classify_youtube_error(err, ydl_warnings=warnings)
+        self.assertIn("bot verification", res.lower())
+
 
 class TestDownloaderConfiguration(unittest.TestCase):
-    """Verifies that yt-dlp is configured with IPv4, Node JS runtime, and player client fallbacks."""
+    """Verifies that yt-dlp is configured with IPv4, detected JS runtimes, client fallbacks, and logger."""
 
     def test_get_js_runtimes(self):
         runtimes = _get_js_runtimes()
         self.assertIsInstance(runtimes, dict)
-        # Node.js is installed on this PC
+        # Node.js is installed on this Windows PC
         self.assertIn("node", runtimes)
+        self.assertIn("path", runtimes["node"])
+
+    @patch("services.downloader._find_js_runtime", return_value=None)
+    def test_get_js_runtimes_empty_when_missing(self, _mock_find):
+        runtimes = _get_js_runtimes()
+        self.assertEqual(runtimes, {})
 
     def test_get_base_ydl_opts(self):
-        opts = _get_base_ydl_opts()
+        ydl_logger = _YtDlpLogger()
+        opts = _get_base_ydl_opts(ydl_logger=ydl_logger, use_impersonate=True)
         self.assertEqual(opts.get("source_address"), "0.0.0.0")  # Force IPv4
         self.assertIn("js_runtimes", opts)
         self.assertIn("node", opts["js_runtimes"])
-        self.assertIn("extractor_args", opts)
-        self.assertIn("youtube", opts["extractor_args"])
-        self.assertIn("player_client", opts["extractor_args"]["youtube"])
-        clients = opts["extractor_args"]["youtube"]["player_client"]
-        self.assertTrue(len(clients) >= 4)
-        self.assertIn("tv_samsung", clients)
-        self.assertIn("web", clients)
+        self.assertEqual(opts.get("remote_components"), set(DEFAULT_REMOTE_COMPONENTS))
+        self.assertIs(opts.get("logger"), ydl_logger)
+        self.assertEqual(opts["extractor_args"]["youtube"]["player_client"], PRIMARY_PLAYER_CLIENTS)
+
+    @patch("services.downloader.importlib.util.find_spec", return_value=None)
+    def test_impersonate_skipped_safely_when_curl_cffi_missing(self, _mock_spec):
+        self.assertIsNone(_get_impersonate_target())
+        opts = _get_base_ydl_opts(use_impersonate=True)
+        self.assertNotIn("impersonate", opts)
+
+    def test_ytdlp_logger_captures_warnings_and_errors(self):
+        ydl_logger = _YtDlpLogger(max_entries=3)
+        ydl_logger.warning("warn 1")
+        ydl_logger.warning("warn 2")
+        ydl_logger.error("err 1")
+        self.assertEqual(ydl_logger.warnings, ["warn 1", "warn 2"])
+        self.assertEqual(ydl_logger.errors, ["err 1"])
+        self.assertEqual(ydl_logger.combined_messages(), ["warn 1", "warn 2", "err 1"])
 
     def test_safe_filename(self):
         fn = safe_filename("A Crazy Video! (1080p) / Best Moments", "dQw4w9WgXcQ")
@@ -138,7 +178,7 @@ class TestDownloaderConfiguration(unittest.TestCase):
 
 
 class TestDownloaderCache(unittest.TestCase):
-    """Verifies caching behavior."""
+    """Verifies caching and retry classification behavior."""
 
     @patch("services.downloader.find_completed_video")
     def test_cached_video_returns_without_network(self, mock_find):
@@ -154,6 +194,27 @@ class TestDownloaderCache(unittest.TestCase):
         self.assertTrue(res.success)
         self.assertEqual(res.filename, "Test_Video_dQw4w9WgXcQ.mp4")
         self.assertEqual(res.file_size, 1234567)
+
+    @patch("services.downloader.time.sleep")
+    @patch("services.downloader.find_completed_video", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    def test_metadata_retry_uses_fallback_clients_and_reports_error(self, mock_ydl_cls, _mock_find, _mock_sleep):
+        seen_clients = []
+
+        def side_effect(opts):
+            seen_clients.append(opts["extractor_args"]["youtube"]["player_client"])
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            opts["logger"].warning("[youtube] abcdefghijk: HTTP Error 403 on client")
+            instance.extract_info.side_effect = Exception("Failed to extract any player response")
+            return instance
+
+        mock_ydl_cls.side_effect = side_effect
+        res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
+
+        self.assertFalse(res.success)
+        self.assertEqual(seen_clients, [PRIMARY_PLAYER_CLIENTS, FALLBACK_PLAYER_CLIENTS])
+        self.assertIn("playable response", res.reason.lower())
 
 
 if __name__ == "__main__":

@@ -16,10 +16,13 @@ Rules:
 
 import os
 import re
+import sys
+import sysconfig
 import time
 import uuid
 import shutil
 import logging
+import importlib.util
 import threading
 import subprocess
 from pathlib import Path
@@ -32,6 +35,10 @@ logger = logging.getLogger(__name__)
 DOWNLOADS_DIR = Path(__file__).parent.parent / "downloads"
 MAX_FILESIZE_BYTES = 500 * 1024 * 1024   # 500 MB hard limit
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+PRIMARY_PLAYER_CLIENTS = ["default"]
+FALLBACK_PLAYER_CLIENTS = ["tv", "android_vr", "web_embedded", "mweb", "ios"]
+DEFAULT_REMOTE_COMPONENTS = {"ejs:github"}
 
 # ── Thread-Safe Per-Video Locks ───────────────────────────────────────────────
 _video_locks_guard = threading.Lock()
@@ -155,57 +162,162 @@ def extract_video_id(url: str) -> Optional[str]:
     return None
 
 
+# ── Structured yt-dlp Logger ──────────────────────────────────────────────────
+class _YtDlpLogger:
+    """
+    Captures yt-dlp debug, warning, and error messages so Render/server logs show
+    the real per-client extraction diagnostics instead of hiding them.
+    """
+    def __init__(self, max_entries: int = 30):
+        self.warnings: List[str] = []
+        self.errors: List[str] = []
+        self._max_entries = max_entries
+
+    def debug(self, msg: str) -> None:
+        if msg and ("[jsc" in msg or "player api" in msg.lower() or "impersonat" in msg.lower()):
+            logger.debug("[yt-dlp] %s", msg)
+
+    def info(self, msg: str) -> None:
+        if msg:
+            logger.info("[yt-dlp] %s", msg)
+
+    def warning(self, msg: str) -> None:
+        if msg:
+            if len(self.warnings) < self._max_entries:
+                self.warnings.append(msg)
+            logger.warning("[yt-dlp] %s", msg)
+
+    def error(self, msg: str) -> None:
+        if msg:
+            if len(self.errors) < self._max_entries:
+                self.errors.append(msg)
+            logger.error("[yt-dlp] %s", msg)
+
+    def combined_messages(self) -> List[str]:
+        return self.warnings + self.errors
+
+
 # ── Player Client & JS Runtime Configuration ──────────────────────────────────
+def _find_js_runtime(name: str) -> Optional[str]:
+    """
+    Locates a JavaScript runtime executable (`deno` or `node`) on PATH or inside
+    the active Python environment's Scripts/bin directory.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+
+    exe_name = f"{name}.exe" if os.name == "nt" else name
+    candidate_dirs = []
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        candidate_dirs.append(Path(scripts_dir))
+    candidate_dirs.append(Path(sys.executable).resolve().parent)
+
+    for directory in candidate_dirs:
+        candidate = directory / exe_name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _get_js_runtimes() -> Dict[str, Any]:
     """
-    Detects installed JavaScript runtimes (Node.js, Deno) on the local system.
-    yt-dlp uses JS runtimes to solve YouTube JavaScript challenges locally without
-    needing user accounts or browser cookies.
+    Detects installed JavaScript runtimes (Deno, Node.js) on the system.
+    Only registers runtimes that actually exist on disk so yt-dlp never gets
+    misleading dummy runtime entries when neither binary is installed.
     """
     runtimes: Dict[str, Any] = {}
-    if shutil.which("node"):
-        runtimes["node"] = {}
-    if shutil.which("deno"):
-        runtimes["deno"] = {}
-    return runtimes or {"deno": {}}
+    deno_path = _find_js_runtime("deno")
+    if deno_path:
+        runtimes["deno"] = {"path": deno_path}
+
+    node_path = _find_js_runtime("node")
+    if node_path:
+        runtimes["node"] = {"path": node_path}
+
+    if not runtimes:
+        logger.warning(
+            "No JavaScript runtime (deno or node) detected on PATH or venv Scripts; "
+            "JS-based YouTube challenge solving may be limited."
+        )
+    return runtimes
 
 
-def _get_base_ydl_opts(extra_extractor_clients: Optional[List[str]] = None) -> Dict[str, Any]:
+def _get_impersonate_target() -> Optional[Any]:
+    """
+    Returns an ImpersonateTarget('chrome') when curl_cffi is installed so yt-dlp
+    can optionally impersonate a browser TLS fingerprint during retries.
+    Returns None safely when curl_cffi is not installed.
+    """
+    if importlib.util.find_spec("curl_cffi") is None:
+        return None
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        return ImpersonateTarget.from_str("chrome")
+    except Exception as exc:
+        logger.debug("Could not initialize impersonate target: %s", exc)
+        return None
+
+
+def _get_base_ydl_opts(
+    extra_extractor_clients: Optional[List[str]] = None,
+    ydl_logger: Optional[_YtDlpLogger] = None,
+    use_impersonate: bool = False,
+) -> Dict[str, Any]:
     """
     Builds the base yt-dlp configuration for reliable public YouTube extraction:
     - Forces IPv4 (0.0.0.0) to avoid dynamic/flagged IPv6 ranges that trigger bot checks.
-    - Enables local JS runtime (Node.js v22+) for solving client challenges.
-    - Specifies supported player client fallbacks.
+    - Registers detected local JS runtimes (Deno/Node) + EJS remote components.
+    - Uses yt-dlp's curated 'default' clients on primary attempt, or explicit fallback clients.
+    - Attaches structured logger so per-client warnings surface in server logs.
+    - Safely attaches browser TLS impersonation on retries only when curl_cffi is installed.
     """
-    clients = extra_extractor_clients or ["tv_samsung", "visionos", "web", "android", "ios", "mweb"]
-    return {
+    clients = extra_extractor_clients or list(PRIMARY_PLAYER_CLIENTS)
+    js_runtimes = _get_js_runtimes()
+
+    opts: Dict[str, Any] = {
         "source_address": "0.0.0.0",  # Forces IPv4
-        "js_runtimes": _get_js_runtimes(),
+        "js_runtimes": js_runtimes,
         "extractor_args": {
             "youtube": {
                 "player_client": clients,
             }
         },
     }
+    if js_runtimes:
+        opts["remote_components"] = set(DEFAULT_REMOTE_COMPONENTS)
+    if ydl_logger is not None:
+        opts["logger"] = ydl_logger
+    if use_impersonate:
+        target = _get_impersonate_target()
+        if target is not None:
+            opts["impersonate"] = target
+    return opts
 
 
 # ── Granular Error Classification ─────────────────────────────────────────────
-def classify_youtube_error(exc: Exception) -> str:
+def classify_youtube_error(
+    exc: Exception,
+    ydl_warnings: Optional[List[str]] = None,
+) -> str:
     """
-    Classifies yt-dlp exceptions into user-friendly, specific error messages.
-    Does NOT misclassify bot challenges, rate-limits, or network issues as private videos.
+    Classifies yt-dlp exceptions (and captured per-client warnings) into user-friendly,
+    specific error messages without misclassifying bot checks, IP blocks, or network
+    issues as private videos.
     """
     error_msg = str(exc)
-    error_lower = error_msg.lower()
+    diagnostics = " ".join(ydl_warnings) if ydl_warnings else ""
+    combined_lower = f"{error_msg} {diagnostics}".lower()
 
     # 1. Bot verification / CAPTCHA
     if (
-        "sign in to confirm you're not a bot" in error_lower
-        or "sign in to confirm you’re not a bot" in error_lower
-        or "confirm you're not a bot" in error_lower
-        or "confirm you’re not a bot" in error_lower
-        or "playercaptchaviewmodel" in error_lower
-        or "captcha challenge" in error_lower
+        "sign in to confirm you're not a bot" in combined_lower
+        or "sign in to confirm you’re not a bot" in combined_lower
+        or "confirm you're not a bot" in combined_lower
+        or "confirm you’re not a bot" in combined_lower
+        or "playercaptchaviewmodel" in combined_lower
+        or "captcha challenge" in combined_lower
     ):
         return (
             "YouTube is currently requesting bot verification for this video. "
@@ -214,20 +326,20 @@ def classify_youtube_error(exc: Exception) -> str:
 
     # 2. Private video
     if (
-        "private video" in error_lower
-        or "this video is private" in error_lower
-        or "video is private" in error_lower
+        "private video" in combined_lower
+        or "this video is private" in combined_lower
+        or "video is private" in combined_lower
     ):
         return "This video is private. Only publicly accessible videos can be processed."
 
     # 3. Login required / Age-restricted / Members-only
     if (
-        "sign in to confirm your age" in error_lower
-        or "age-restricted" in error_lower
-        or "members-only" in error_lower
-        or "join this channel" in error_lower
-        or "requires payment" in error_lower
-        or "sign in" in error_lower
+        "sign in to confirm your age" in combined_lower
+        or "age-restricted" in combined_lower
+        or "members-only" in combined_lower
+        or "join this channel" in combined_lower
+        or "requires payment" in combined_lower
+        or "sign in" in combined_lower
     ):
         return (
             "This video requires signing in (e.g. age-restricted or members-only). "
@@ -236,57 +348,73 @@ def classify_youtube_error(exc: Exception) -> str:
 
     # 4. Geo-restricted
     if (
-        "not made this video available in your country" in error_lower
-        or "not available in your country" in error_lower
-        or "geo_restricted" in error_lower
-        or "geo-restricted" in error_lower
-        or "georestricted" in error_lower
+        "not made this video available in your country" in combined_lower
+        or "not available in your country" in combined_lower
+        or "geo_restricted" in combined_lower
+        or "geo-restricted" in combined_lower
+        or "georestricted" in combined_lower
     ):
         return "This video is not available in your region due to geographic restrictions."
 
     # 5. Unavailable / Removed / Terminated / Deleted
     if (
-        "video unavailable" in error_lower
-        or "this video is not available" in error_lower
-        or "has been removed" in error_lower
-        or "account associated with this video has been terminated" in error_lower
-        or "copyright claim" in error_lower
-        or "deleted" in error_lower
-        or "unavailable" in error_lower
+        "video unavailable" in combined_lower
+        or "this video is not available" in combined_lower
+        or "has been removed" in combined_lower
+        or "account associated with this video has been terminated" in combined_lower
+        or "copyright claim" in combined_lower
+        or "deleted" in combined_lower
+        or "unavailable" in combined_lower
     ):
         return "This video is unavailable, deleted, or removed."
 
     # 6. Rate-limited / HTTP 429
     if (
-        "http error 429" in error_lower
-        or "too many requests" in error_lower
-        or "rate-limited" in error_lower
-        or "this content isn't available, try again later" in error_lower
+        "http error 429" in combined_lower
+        or "too many requests" in combined_lower
+        or "rate-limited" in combined_lower
+        or "this content isn't available, try again later" in combined_lower
     ):
         return "YouTube request rate limit reached. Please wait a few moments and try again."
 
     # 7. File size limit
     if (
-        "file is larger than max-filesize" in error_lower
-        or "larger than max-filesize" in error_lower
+        "file is larger than max-filesize" in combined_lower
+        or "larger than max-filesize" in combined_lower
     ):
         return f"Video exceeds the {MAX_FILESIZE_BYTES // (1024 * 1024)} MB size limit."
 
     # 8. Network connection / DNS / Timeout errors
     if (
-        "getaddrinfo failed" in error_lower
-        or "winerror 10060" in error_lower
-        or "timed out" in error_lower
-        or "timeout" in error_lower
-        or "connection refused" in error_lower
-        or "connection reset" in error_lower
-        or "remotedisconnected" in error_lower
-        or "network is unreachable" in error_lower
-        or "failed to establish a new connection" in error_lower
+        "getaddrinfo failed" in combined_lower
+        or "winerror 10060" in combined_lower
+        or "timed out" in combined_lower
+        or "timeout" in combined_lower
+        or "connection refused" in combined_lower
+        or "connection reset" in combined_lower
+        or "remotedisconnected" in combined_lower
+        or "network is unreachable" in combined_lower
+        or "failed to establish a new connection" in combined_lower
     ):
         return "Network error connecting to YouTube. Please check your internet connection."
 
-    # 9. Generic clean fallback
+    # 9. Datacenter IP block or player response extraction failure
+    if (
+        "all player responses are invalid" in combined_lower
+        or "your ip is likely being blocked by youtube" in combined_lower
+    ):
+        return (
+            "YouTube blocked player extraction from this server's IP address. "
+            "Please try again later or run ClipAI locally."
+        )
+
+    if "failed to extract any player response" in combined_lower:
+        return (
+            "YouTube did not return a playable response for this video "
+            "(the server IP may be restricted or extraction clients were blocked)."
+        )
+
+    # 10. Generic clean fallback
     clean_err = re.sub(r"[^\w\s:.-]", "", error_msg)[:120].strip()
     return f"Download failed: {clean_err}" if clean_err else "Download failed due to an unexpected error."
 
@@ -300,7 +428,7 @@ def download_video(url: str) -> DownloadResult:
     - Runs download in an isolated unique temporary directory per job.
     - Single fragment download on Windows to prevent WinError 32.
     - Never overwrites or deletes existing completed videos.
-    - Safe retry handling and granular error classification.
+    - Safe retry handling, structured diagnostics, and granular error classification.
     """
     try:
         import yt_dlp
@@ -323,11 +451,11 @@ def download_video(url: str) -> DownloadResult:
     ffmpeg_ok = check_ffmpeg()
 
     # Step 1: Extract info without downloading (fast metadata check with safe retry)
-    base_opts = _get_base_ydl_opts()
+    ydl_logger = _YtDlpLogger()
+    base_opts = _get_base_ydl_opts(ydl_logger=ydl_logger)
     ydl_info_opts = {
         **base_opts,
         "quiet": True,
-        "no_warnings": True,
         "extract_flat": False,
         "noplaylist": True,
     }
@@ -337,21 +465,30 @@ def download_video(url: str) -> DownloadResult:
         with yt_dlp.YoutubeDL(ydl_info_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
-        logger.warning("First metadata extraction attempt failed: %s. Retrying with fallback player clients...", exc)
+        logger.warning(
+            "Primary metadata extraction failed for %s: %s (warnings=%d). Retrying with fallback clients %s...",
+            url, exc, len(ydl_logger.warnings), FALLBACK_PLAYER_CLIENTS,
+        )
         fallback_opts = {
-            **_get_base_ydl_opts(extra_extractor_clients=["mweb", "web_embedded", "android", "ios", "tv"]),
+            **_get_base_ydl_opts(
+                extra_extractor_clients=list(FALLBACK_PLAYER_CLIENTS),
+                ydl_logger=ydl_logger,
+                use_impersonate=True,
+            ),
             "quiet": True,
-            "no_warnings": True,
             "extract_flat": False,
             "noplaylist": True,
         }
         try:
-            time.sleep(1.0)
+            time.sleep(1.5)
             with yt_dlp.YoutubeDL(fallback_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as retry_exc:
-            reason = classify_youtube_error(retry_exc)
-            logger.error("Metadata extraction failed after retry: %s", retry_exc)
+            reason = classify_youtube_error(retry_exc, ydl_warnings=ydl_logger.combined_messages())
+            logger.error(
+                "Metadata extraction failed after retry for %s: %s | recent warnings=%s",
+                url, retry_exc, ydl_logger.warnings[-5:],
+            )
             return DownloadResult(success=False, reason=reason)
 
     if info is None:
@@ -431,12 +568,19 @@ def download_video(url: str) -> DownloadResult:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([url])
             except Exception as exc:
-                logger.warning("Download failed on primary attempt: %s. Retrying with fallback clients...", exc)
+                logger.warning(
+                    "Download failed on primary attempt for %s: %s. Retrying with fallback clients %s...",
+                    url, exc, FALLBACK_PLAYER_CLIENTS,
+                )
                 retry_opts = {
                     **ydl_opts,
-                    **_get_base_ydl_opts(extra_extractor_clients=["mweb", "web_embedded", "android", "ios", "tv"]),
+                    **_get_base_ydl_opts(
+                        extra_extractor_clients=list(FALLBACK_PLAYER_CLIENTS),
+                        ydl_logger=ydl_logger,
+                        use_impersonate=True,
+                    ),
                 }
-                time.sleep(1.0)
+                time.sleep(1.5)
                 with yt_dlp.YoutubeDL(retry_opts) as ydl:
                     ydl.download([url])
 
@@ -491,8 +635,11 @@ def download_video(url: str) -> DownloadResult:
             )
 
         except Exception as exc:
-            reason = classify_youtube_error(exc)
-            logger.error("Download error for %s: %s (classified: %s)", url, exc, reason)
+            reason = classify_youtube_error(exc, ydl_warnings=ydl_logger.combined_messages())
+            logger.error(
+                "Download error for %s: %s (classified: %s) | recent warnings=%s",
+                url, exc, reason, ydl_logger.warnings[-5:],
+            )
             return DownloadResult(success=False, reason=reason)
 
         finally:
