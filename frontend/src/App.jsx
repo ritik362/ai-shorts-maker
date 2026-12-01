@@ -2,7 +2,7 @@
 import { useState, useRef, useEffect } from "react";
 import "./App.css";
 
-const BACKEND_URL = "http://127.0.0.1:8000";
+const BACKEND_URL = "https://ai-shorts-maker-4jfh.onrender.com";
 const ALLOWED_TYPES = ["video/mp4", "video/quicktime", "video/webm"];
 const ALLOWED_EXTENSIONS = [".mp4", ".mov", ".webm"];
 
