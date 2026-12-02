@@ -13,6 +13,7 @@ Optimization:
 - Slices and formats speech into short, high-engagement 3–5 word subtitle cards.
 """
 
+import os
 import re
 import uuid
 import shutil
@@ -26,8 +27,22 @@ from services.highlight_detector import SpeechSegment, get_whisper_model
 
 logger = logging.getLogger(__name__)
 
-# Native Windows font designed for all Indic and Latin scripts
-ASS_FONT_NAME = "Nirmala UI"
+# OS-aware default subtitle fonts (overrideable via ASS_FONT_NAME env var):
+# - Windows uses native 'Nirmala UI' for Latin, Hindi (Devanagari), and Punjabi (Gurmukhi).
+# - Linux uses 'Noto Sans' with fontconfig fallback to fonts-noto-core Indic families.
+WINDOWS_ASS_FONT_NAME = "Nirmala UI"
+LINUX_ASS_FONT_NAME = "Noto Sans"
+
+
+def get_ass_font_name() -> str:
+    """Returns the subtitle font name for ASS styling based on env override and host OS."""
+    override = os.getenv("ASS_FONT_NAME", "").strip()
+    if override:
+        return override
+    return WINDOWS_ASS_FONT_NAME if os.name == "nt" else LINUX_ASS_FONT_NAME
+
+
+ASS_FONT_NAME = get_ass_font_name()
 FONT_SIZE = 58
 OUTLINE_SIZE = 4
 SHADOW_DEPTH = 2
@@ -103,11 +118,15 @@ def _split_into_snappy_cards(
     return cards
 
 
-def build_ass_content(dialogue_cards: List[Tuple[float, float, str]]) -> str:
+def build_ass_content(
+    dialogue_cards: List[Tuple[float, float, str]],
+    font_name: Optional[str] = None,
+) -> str:
     """
     Constructs a complete ASS subtitle file string configured for a 1080x1920
-    vertical canvas using Nirmala UI font.
+    vertical canvas using Nirmala UI on Windows or Noto Sans on Linux.
     """
+    resolved_font = (font_name or "").strip() or get_ass_font_name()
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -116,7 +135,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{ASS_FONT_NAME},{FONT_SIZE},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{OUTLINE_SIZE},{SHADOW_DEPTH},2,40,40,{MARGIN_VERTICAL},1
+Style: Default,{resolved_font},{FONT_SIZE},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{OUTLINE_SIZE},{SHADOW_DEPTH},2,40,40,{MARGIN_VERTICAL},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

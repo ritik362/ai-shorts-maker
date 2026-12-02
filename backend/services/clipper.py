@@ -18,6 +18,7 @@ Constraints:
   - Partial output files are cleaned up on any error.
 """
 
+import os
 import re
 import json
 import uuid
@@ -43,6 +44,47 @@ VIDEO_CODEC  = "libx264"
 AUDIO_CODEC  = "aac"
 CRF          = "23"          # 18 = near-lossless, 28 = smaller; 23 is default
 PRESET       = "fast"        # veryfast/fast/medium — fast is good for 8 GB
+DEFAULT_FFMPEG_TIMEOUT = 300
+
+_VALID_FFMPEG_PRESETS = {
+    "ultrafast", "superfast", "veryfast", "faster",
+    "fast", "medium", "slow", "slower", "veryslow",
+}
+
+
+def get_ffmpeg_preset() -> str:
+    """Returns FFmpeg x264 preset from env override or local default ('fast')."""
+    raw = os.getenv("FFMPEG_PRESET", "").strip().lower()
+    if not raw:
+        return PRESET
+    if raw in _VALID_FFMPEG_PRESETS:
+        return raw
+    logger.warning("Invalid FFMPEG_PRESET='%s'; using default '%s'.", raw, PRESET)
+    return PRESET
+
+
+def get_ffmpeg_threads() -> int:
+    """Returns configured FFmpeg thread cap from env (0 = FFmpeg auto locally)."""
+    raw = os.getenv("FFMPEG_THREADS", "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, min(16, int(raw)))
+    except ValueError:
+        logger.warning("Invalid FFMPEG_THREADS='%s'; using auto (0).", raw)
+        return 0
+
+
+def get_ffmpeg_timeout() -> int:
+    """Returns per-clip FFmpeg render timeout in seconds."""
+    raw = os.getenv("FFMPEG_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_FFMPEG_TIMEOUT
+    try:
+        return max(30, int(raw))
+    except ValueError:
+        logger.warning("Invalid FFMPEG_TIMEOUT='%s'; using default %ds.", raw, DEFAULT_FFMPEG_TIMEOUT)
+        return DEFAULT_FFMPEG_TIMEOUT
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -272,7 +314,7 @@ def _build_ffmpeg_cmd(
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2[out]"
         )
 
-    return [
+    cmd = [
         ffmpeg_path(),
         "-y",                          # overwrite output without asking
         "-ss", str(start_sec),         # input-side seek (fast)
@@ -283,11 +325,15 @@ def _build_ffmpeg_cmd(
         "-map", "0:a?",                # audio (optional — keep if present)
         "-c:v", VIDEO_CODEC,
         "-crf", CRF,
-        "-preset", PRESET,
+        "-preset", get_ffmpeg_preset(),
         "-c:a", AUDIO_CODEC,
         "-movflags", "+faststart",     # web-friendly MP4 (moov atom at front)
-        str(output_path),
     ]
+    threads = get_ffmpeg_threads()
+    if threads > 0:
+        cmd.extend(["-threads", str(threads)])
+    cmd.append(str(output_path))
+    return cmd
 
 
 # ── Result dataclass ───────────────────────────────────────────────────────────
@@ -555,12 +601,13 @@ def process_video(
 
         cmd = _build_ffmpeg_cmd(source, out_path, round(start, 2), clip_duration, ass_path=ass_path)
 
+        ffmpeg_timeout = get_ffmpeg_timeout()
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=300,          # 5-min timeout per clip
+                timeout=ffmpeg_timeout,
             )
 
             if proc.returncode != 0:
@@ -603,7 +650,7 @@ def process_video(
 
         except subprocess.TimeoutExpired:
             _cleanup_file(out_path)
-            err_reason = f"Clip {idx + 1} timed out after 5 minutes."
+            err_reason = f"Clip {idx + 1} timed out after {ffmpeg_timeout}s."
             if progress_callback:
                 progress_callback(
                     current_clip=idx + 1,

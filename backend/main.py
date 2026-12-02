@@ -3,13 +3,18 @@ ClipAI — FastAPI Backend
 Phase 4: health check + URL validation + downloading + clip cutting.
 """
 
-from fastapi import FastAPI, HTTPException
+from contextlib import asynccontextmanager
+import importlib.util
+import logging
+import os
+from pathlib import Path
+import threading
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from typing import Optional, List
-from pathlib import Path
-import logging
 
 if not logging.getLogger().handlers:
     logging.basicConfig(
@@ -18,31 +23,91 @@ if not logging.getLogger().handlers:
     )
 
 from validators.url_validator import validate_url
-from services.downloader import download_video, check_ffmpeg
+from services.downloader import download_video, check_ffmpeg, _get_js_runtimes
+from services.uploader import save_uploaded_video, get_max_upload_mb
+from services.highlight_detector import get_whisper_config
+from services.caption_generator import get_ass_font_name
+from services.cleanup import (
+    get_cleanup_interval_seconds,
+    get_clip_ttl_hours,
+    get_source_ttl_hours,
+    is_auto_cleanup_enabled,
+    run_cleanup_if_due,
+)
 from services.clipper import (
     process_video,
     PROCESSED_DIR,
     DOWNLOADS_DIR,
+    ffprobe_path,
+    get_ffmpeg_preset,
+    get_ffmpeg_threads,
+    get_ffmpeg_timeout,
     get_video_details,
     validate_clip_request,
 )
 from services.task_manager import task_manager
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "https://ai-shorts-maker-rouge.vercel.app",
+]
+
+
+def get_cors_origins() -> List[str]:
+    """
+    Combines default local/Vercel origins with any comma-separated origins
+    from the CORS_ORIGINS environment variable (ignoring empty entries).
+    """
+    origins: List[str] = list(DEFAULT_CORS_ORIGINS)
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    if raw:
+        for item in raw.split(","):
+            origin = item.strip().rstrip("/")
+            if origin and origin != "*" and origin not in origins:
+                origins.append(origin)
+    return origins
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Runs initial TTL cleanup when enabled and stops periodic sweep on shutdown."""
+    stop_event = threading.Event()
+    cleanup_thread: Optional[threading.Thread] = None
+
+    if is_auto_cleanup_enabled():
+        run_cleanup_if_due(force=True)
+        interval = get_cleanup_interval_seconds()
+
+        def _cleanup_loop() -> None:
+            while not stop_event.wait(interval):
+                run_cleanup_if_due(force=False)
+
+        cleanup_thread = threading.Thread(target=_cleanup_loop, daemon=True)
+        cleanup_thread.start()
+
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if cleanup_thread and cleanup_thread.is_alive():
+            cleanup_thread.join(timeout=1.0)
+
 
 # ── App setup ──────────────────────────────────────────────────────────────────
 app = FastAPI(
     title="ClipAI Backend",
     description="Backend API for ClipAI — AI Shorts Maker",
     version="0.4.0",
+    lifespan=lifespan,
 )
 
 # ── CORS ───────────────────────────────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "https://ai-shorts-maker-rouge.vercel.app",
-    ],
+    allow_origins=get_cors_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -66,6 +131,7 @@ class HealthResponse(BaseModel):
     status: str
     message: str
     ffmpeg: str
+    diagnostics: Dict[str, Any] = Field(default_factory=dict)
 
 
 class DownloadRequest(BaseModel):
@@ -78,6 +144,22 @@ class DownloadResponse(BaseModel):
     filename: Optional[str] = None
     title: Optional[str] = None
     file_size: Optional[int] = None
+    reason: Optional[str] = None
+
+
+class UploadResponse(BaseModel):
+    status: str
+    filename: Optional[str] = None
+    original_filename: Optional[str] = None
+    file_size: Optional[int] = None
+    content_type: Optional[str] = None
+    duration: Optional[float] = None
+    duration_formatted: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    recommended_clip_count: Optional[int] = None
+    min_clip_count: Optional[int] = None
+    max_clip_count: Optional[int] = None
     reason: Optional[str] = None
 
 
@@ -163,14 +245,46 @@ class VideoInfoResponse(BaseModel):
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
 
+def _get_yt_dlp_version() -> Optional[str]:
+    """Returns installed yt-dlp version string without importing heavy internals unnecessarily."""
+    try:
+        from yt_dlp import version as ydl_version
+        return getattr(ydl_version, "__version__", None)
+    except Exception:
+        return None
+
+
 @app.get("/health", response_model=HealthResponse, tags=["Health"])
 def health_check():
-    """Returns backend status and FFmpeg availability."""
-    ffmpeg_status = "available" if check_ffmpeg() else "not found - clip processing disabled"
+    """Returns backend status, FFmpeg availability, and safe non-sensitive runtime diagnostics."""
+    ffmpeg_ok = check_ffmpeg()
+    ffmpeg_status = "available" if ffmpeg_ok else "not found - clip processing disabled"
+    runtimes = _get_js_runtimes()
+
+    diagnostics: Dict[str, Any] = {
+        "ffmpeg_available": ffmpeg_ok,
+        "ffprobe_available": ffprobe_path() is not None,
+        "yt_dlp_version": _get_yt_dlp_version(),
+        "js_runtimes": sorted(runtimes.keys()),
+        "curl_cffi_available": importlib.util.find_spec("curl_cffi") is not None,
+        "max_upload_mb": get_max_upload_mb(),
+        "whisper": get_whisper_config(),
+        "ffmpeg_preset": get_ffmpeg_preset(),
+        "ffmpeg_threads": get_ffmpeg_threads(),
+        "ffmpeg_timeout_sec": get_ffmpeg_timeout(),
+        "subtitle_font": get_ass_font_name(),
+        "cleanup": {
+            "enabled": is_auto_cleanup_enabled(),
+            "source_ttl_hours": get_source_ttl_hours(),
+            "clip_ttl_hours": get_clip_ttl_hours(),
+        },
+    }
+
     return HealthResponse(
         status="ok",
         message="ClipAI backend is running.",
         ffmpeg=ffmpeg_status,
+        diagnostics=diagnostics,
     )
 
 
@@ -221,6 +335,48 @@ def download_video_endpoint(body: DownloadRequest):
         filename=result.filename,
         title=result.title,
         file_size=result.file_size,
+    )
+
+
+@app.post("/upload", response_model=UploadResponse, tags=["Upload"])
+async def upload_video_endpoint(
+    file: UploadFile = File(...),
+    confirmed_permission: bool = Form(False),
+):
+    """
+    Streams an uploaded MP4, MOV, or WebM video into backend/downloads/ for
+    shared AI Highlight Detection, Auto Captions, and FFmpeg Shorts rendering.
+    - confirmed_permission must be true (HTTP 403 otherwise).
+    - Streams in 1 MB chunks up to MAX_UPLOAD_MB (default 150 MB; max 500 MB).
+    - Validates signature, video stream, and minimum 20s duration via FFprobe.
+    """
+    if not confirmed_permission:
+        await file.close()
+        raise HTTPException(
+            status_code=403,
+            detail="You must confirm you own or have permission to upload and process this video.",
+        )
+
+    result = await save_uploaded_video(file)
+    if not result.success:
+        raise HTTPException(
+            status_code=result.status_code,
+            detail=result.reason or "Video upload failed.",
+        )
+
+    return UploadResponse(
+        status="success",
+        filename=result.filename,
+        original_filename=result.original_filename,
+        file_size=result.file_size,
+        content_type=result.content_type,
+        duration=result.duration,
+        duration_formatted=result.duration_formatted,
+        width=result.width,
+        height=result.height,
+        recommended_clip_count=result.recommended_clip_count,
+        min_clip_count=result.min_clip_count,
+        max_clip_count=result.max_clip_count,
     )
 
 

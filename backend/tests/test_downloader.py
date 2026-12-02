@@ -17,6 +17,7 @@ sys.path.insert(0, str(backend_dir))
 
 from services.downloader import (
     classify_youtube_error,
+    _is_non_retryable_error,
     _get_base_ydl_opts,
     _get_js_runtimes,
     _get_impersonate_target,
@@ -24,6 +25,7 @@ from services.downloader import (
     PRIMARY_PLAYER_CLIENTS,
     FALLBACK_PLAYER_CLIENTS,
     DEFAULT_REMOTE_COMPONENTS,
+    _build_format_selector,
     safe_filename,
     extract_video_id,
     download_video,
@@ -90,6 +92,33 @@ class TestDownloaderClassification(unittest.TestCase):
             res = classify_youtube_error(err)
             self.assertIn("rate limit", res.lower())
             self.assertNotIn("private", res.lower())
+
+    def test_http_403_errors(self):
+        err1 = Exception("ERROR: unable to download API page: HTTP Error 403: Forbidden")
+        err2 = Exception("HTTP Error 403: Forbidden")
+        for err in [err1, err2]:
+            res = classify_youtube_error(err)
+            self.assertIn("403", res)
+            self.assertNotIn("private", res.lower())
+
+        res_warn = classify_youtube_error(
+            Exception("Failed to extract any player response"),
+            ydl_warnings=["[youtube] dQw4w9WgXcQ: Unable to download API page: HTTP Error 403: Forbidden"],
+        )
+        self.assertIn("403", res_warn)
+        self.assertNotIn("private", res_warn.lower())
+
+    def test_non_retryable_marker_detection(self):
+        self.assertTrue(_is_non_retryable_error(Exception("HTTP Error 429: Too Many Requests")))
+        self.assertTrue(_is_non_retryable_error(Exception("HTTP Error 403: Forbidden")))
+        self.assertTrue(
+            _is_non_retryable_error(
+                Exception("Failed to extract any player response"),
+                ydl_messages=["Unable to download API page: HTTP Error 429: Too Many Requests"],
+            )
+        )
+        self.assertFalse(_is_non_retryable_error(Exception("The read operation timed out")))
+        self.assertFalse(_is_non_retryable_error(Exception("Connection reset by peer")))
 
     def test_network_connection_errors(self):
         err1 = Exception("<urllib3.connection.HTTPSConnection>: Failed to establish a new connection: [Errno 11001] getaddrinfo failed")
@@ -198,14 +227,14 @@ class TestDownloaderCache(unittest.TestCase):
     @patch("services.downloader.time.sleep")
     @patch("services.downloader.find_completed_video", return_value=None)
     @patch("yt_dlp.YoutubeDL")
-    def test_metadata_retry_uses_fallback_clients_and_reports_error(self, mock_ydl_cls, _mock_find, _mock_sleep):
+    def test_no_fallback_retry_on_http_429(self, mock_ydl_cls, _mock_find, mock_sleep):
         seen_clients = []
 
         def side_effect(opts):
             seen_clients.append(opts["extractor_args"]["youtube"]["player_client"])
             instance = MagicMock()
             instance.__enter__.return_value = instance
-            opts["logger"].warning("[youtube] abcdefghijk: HTTP Error 403 on client")
+            opts["logger"].warning("[youtube] abcdefghijk: Unable to download API page: HTTP Error 429: Too Many Requests")
             instance.extract_info.side_effect = Exception("Failed to extract any player response")
             return instance
 
@@ -213,8 +242,174 @@ class TestDownloaderCache(unittest.TestCase):
         res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
 
         self.assertFalse(res.success)
+        self.assertEqual(seen_clients, [PRIMARY_PLAYER_CLIENTS])
+        mock_sleep.assert_not_called()
+        self.assertIn("rate limit", res.reason.lower())
+
+    @patch("services.downloader.time.sleep")
+    @patch("services.downloader.find_completed_video", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    def test_no_fallback_retry_on_http_403(self, mock_ydl_cls, _mock_find, mock_sleep):
+        seen_clients = []
+
+        def side_effect(opts):
+            seen_clients.append(opts["extractor_args"]["youtube"]["player_client"])
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            opts["logger"].warning("[youtube] abcdefghijk: Unable to download API page: HTTP Error 403: Forbidden")
+            instance.extract_info.side_effect = Exception("Failed to extract any player response")
+            return instance
+
+        mock_ydl_cls.side_effect = side_effect
+        res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
+
+        self.assertFalse(res.success)
+        self.assertEqual(seen_clients, [PRIMARY_PLAYER_CLIENTS])
+        mock_sleep.assert_not_called()
+        self.assertIn("403", res.reason)
+
+    @patch("services.downloader.time.sleep")
+    @patch("services.downloader.find_completed_video", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    def test_temporary_network_failure_triggers_fallback_clients_retry(self, mock_ydl_cls, _mock_find, mock_sleep):
+        seen_clients = []
+
+        def side_effect(opts):
+            seen_clients.append(opts["extractor_args"]["youtube"]["player_client"])
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            instance.extract_info.side_effect = Exception("The read operation timed out")
+            return instance
+
+        mock_ydl_cls.side_effect = side_effect
+        res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
+
+        self.assertFalse(res.success)
         self.assertEqual(seen_clients, [PRIMARY_PLAYER_CLIENTS, FALLBACK_PLAYER_CLIENTS])
-        self.assertIn("playable response", res.reason.lower())
+        mock_sleep.assert_called_once()
+        self.assertIn("network error", res.reason.lower())
+
+    @patch("services.downloader.time.sleep")
+    @patch("services.downloader._is_valid_video_file", return_value=True)
+    @patch("services.downloader.find_completed_video", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    def test_download_reuses_extracted_info_without_duplicate_extract(
+        self, mock_ydl_cls, _mock_find, _mock_valid, mock_sleep
+    ):
+        instances = []
+
+        def side_effect(opts):
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            if "paths" not in opts:
+                instance.extract_info.return_value = {
+                    "id": "abcdefghijk",
+                    "title": "Sample Video",
+                    "filesize": 2048,
+                    "formats": [{"format_id": "18"}],
+                }
+            else:
+                temp_dir = Path(opts["paths"]["home"])
+                (temp_dir / "abcdefghijk.mp4").write_bytes(b"fake-mp4-data")
+            instances.append(instance)
+            return instance
+
+        mock_ydl_cls.side_effect = side_effect
+        res = None
+        try:
+            res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.filename, "Sample_Video_abcdefghijk.mp4")
+            self.assertEqual(res.file_size, len(b"fake-mp4-data"))
+            self.assertEqual(len(instances), 2)
+            instances[0].extract_info.assert_called_once()
+            instances[1].process_ie_result.assert_called_once()
+            instances[1].download.assert_not_called()
+            mock_sleep.assert_not_called()
+        finally:
+            if res and res.filename:
+                (backend_dir / "downloads" / res.filename).unlink(missing_ok=True)
+
+    @patch("services.downloader.time.sleep")
+    @patch("services.downloader.find_completed_video", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    def test_no_fallback_retry_on_download_phase_403(self, mock_ydl_cls, _mock_find, mock_sleep):
+        seen_clients = []
+
+        def side_effect(opts):
+            seen_clients.append(opts["extractor_args"]["youtube"]["player_client"])
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            if "paths" not in opts:
+                instance.extract_info.return_value = {
+                    "id": "abcdefghijk",
+                    "title": "Sample Video",
+                    "filesize": 2048,
+                    "formats": [{"format_id": "18"}],
+                }
+            else:
+                instance.process_ie_result.side_effect = Exception("HTTP Error 403: Forbidden")
+            return instance
+
+        mock_ydl_cls.side_effect = side_effect
+        res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
+
+        self.assertFalse(res.success)
+        self.assertEqual(seen_clients, [PRIMARY_PLAYER_CLIENTS, PRIMARY_PLAYER_CLIENTS])
+        mock_sleep.assert_not_called()
+        self.assertIn("403", res.reason)
+
+    def test_format_selector_caps_at_1080p_and_downscales_oversized(self):
+        fmt_ffmpeg = _build_format_selector(ffmpeg_ok=True)
+        self.assertIn("height<=1080", fmt_ffmpeg)
+        fmt_no_ffmpeg = _build_format_selector(ffmpeg_ok=False)
+        self.assertIn("height<=1080", fmt_no_ffmpeg)
+
+    @patch("services.downloader.time.sleep")
+    @patch("services.downloader._is_valid_video_file", return_value=True)
+    @patch("services.downloader.find_completed_video", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    def test_oversized_1080p_downselects_720p_in_memory(
+        self, mock_ydl_cls, _mock_find, _mock_valid, mock_sleep
+    ):
+        seen_formats = []
+
+        def side_effect(opts):
+            seen_formats.append(opts.get("format", ""))
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            if opts.get("noplaylist") and "paths" not in opts:
+                if "height<=1080" in opts.get("format", ""):
+                    instance.extract_info.return_value = {
+                        "id": "abcdefghijk",
+                        "title": "Long 4K Video",
+                        "filesize": 700 * 1024 * 1024,
+                        "formats": [{"format_id": "137"}, {"format_id": "136"}],
+                    }
+                else:
+                    instance.process_ie_result.return_value = {
+                        "id": "abcdefghijk",
+                        "title": "Long 4K Video",
+                        "filesize": 180 * 1024 * 1024,
+                        "formats": [{"format_id": "136"}],
+                    }
+            else:
+                temp_dir = Path(opts["paths"]["home"])
+                (temp_dir / "abcdefghijk.mp4").write_bytes(b"fake-720p-mp4")
+            return instance
+
+        mock_ydl_cls.side_effect = side_effect
+        res = None
+        try:
+            res = download_video("https://www.youtube.com/watch?v=abcdefghijk")
+            self.assertTrue(res.success)
+            self.assertEqual(res.filename, "Long_4K_Video_abcdefghijk.mp4")
+            self.assertTrue(any("height<=720" in f for f in seen_formats))
+            mock_sleep.assert_not_called()
+        finally:
+            if res and res.filename:
+                (backend_dir / "downloads" / res.filename).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

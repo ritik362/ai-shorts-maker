@@ -2,13 +2,26 @@
 import { useState, useRef, useEffect } from "react";
 import "./App.css";
 
-const BACKEND_URL = "https://ai-shorts-maker-4jfh.onrender.com";
+const BACKEND_URL =
+  import.meta.env.VITE_API_URL || "https://ai-shorts-maker-4jfh.onrender.com";
 const ALLOWED_TYPES = ["video/mp4", "video/quicktime", "video/webm"];
 const ALLOWED_EXTENSIONS = [".mp4", ".mov", ".webm"];
+const MAX_CLIENT_FILE_BYTES = 500 * 1024 * 1024; // 500 MB hard browser safety limit
 
 function formatFileSize(bytes) {
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
   return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+}
+
+function sanitizeServerErrorMessage(rawMessage, fallbackMessage) {
+  if (!rawMessage || typeof rawMessage !== "string") {
+    return fallbackMessage;
+  }
+  const trimmed = rawMessage.trim();
+  if (!trimmed || trimmed.includes("Traceback (most recent call last)")) {
+    return fallbackMessage;
+  }
+  return trimmed.slice(0, 220);
 }
 
 function App() {
@@ -24,10 +37,14 @@ function App() {
 
   const fileInputRef = useRef(null);
   const pollTimerRef = useRef(null);
+  const xhrRef = useRef(null);
+  const isSubmittingRef = useRef(false);
+  const activeRunIdRef = useRef(0);
+  const previewUrlRef = useRef(null);
 
   // Permission & Pipeline states
   const [hasPermission, setHasPermission] = useState(false);
-  const [stage, setStage] = useState("idle"); // idle | validating | downloading | analyzing | processing | completed | error
+  const [stage, setStage] = useState("idle"); // idle | validating | uploading | downloading | analyzing | processing | completed | error
   const [progress, setProgress] = useState(0);
   const [currentClip, setCurrentClip] = useState(0);
   const [totalClips, setTotalClips] = useState(0);
@@ -43,22 +60,37 @@ function App() {
     }
   };
 
-  // Clean up polling on unmount
+  // Clean up polling, active upload, and object URLs on unmount
   useEffect(() => {
-    return () => stopPolling();
+    return () => {
+      activeRunIdRef.current += 1;
+      stopPolling();
+      if (xhrRef.current) {
+        xhrRef.current.abort();
+        xhrRef.current = null;
+      }
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+    };
   }, []);
 
   // ── File Validation & Processing ──────────────────────────────
   const processFile = (file) => {
+    if (isLoading || isSubmittingRef.current) return;
     setUploadError("");
 
     if (!file) return;
 
     // BUG-FIX 1: some OS/browsers report MOV as "" or non-standard types,
     // so always fall back to extension check as primary gate.
-    const ext = "." + file.name.split(".").pop().toLowerCase();
+    const ext = file.name.includes(".")
+      ? "." + file.name.split(".").pop().toLowerCase()
+      : "";
     const isValidType =
-      ALLOWED_TYPES.includes(file.type) || ALLOWED_EXTENSIONS.includes(ext);
+      ALLOWED_EXTENSIONS.includes(ext) &&
+      (!file.type || ALLOWED_TYPES.includes(file.type));
 
     if (!isValidType) {
       setUploadError(
@@ -67,15 +99,36 @@ function App() {
       return;
     }
 
-    // BUG-FIX 2: revoke BEFORE creating a new object URL so memory is freed
-    // even when previewUrl state hasn't updated yet (stale closure guard).
-    setPreviewUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return URL.createObjectURL(file);
-    });
+    if (file.size <= 0) {
+      setUploadError(`❌ Selected file "${file.name}" is empty.`);
+      return;
+    }
+
+    if (file.size > MAX_CLIENT_FILE_BYTES) {
+      setUploadError(
+        `❌ File "${file.name}" (${formatFileSize(file.size)}) exceeds the 500 MB maximum limit.`
+      );
+      return;
+    }
+
+    const hadUrl = Boolean(videoUrl.trim());
+    if (hadUrl) {
+      setVideoUrl("");
+    }
+
+    // Revoke previous object URL BEFORE creating a new one to prevent memory leaks.
+    const nextPreview = URL.createObjectURL(file);
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+    previewUrlRef.current = nextPreview;
+    setPreviewUrl(nextPreview);
     setUploadedFile(file);
-    // BUG-FIX 3: clear any previous status message when a new file is chosen
-    setStatus("");
+    setStatus(
+      hadUrl
+        ? `Selected "${file.name}" for upload (cleared Video URL so only one input is active).`
+        : ""
+    );
   };
 
   const handleFileChange = (e) => {
@@ -85,20 +138,38 @@ function App() {
   };
 
   const handleRemoveFile = () => {
-    // BUG-FIX 5: use functional setter to safely revoke regardless of closure timing
-    setPreviewUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
+    if (isLoading || isSubmittingRef.current) return;
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewUrl(null);
     setUploadedFile(null);
     setUploadError("");
     setStatus("");
   };
 
+  const handleVideoUrlChange = (e) => {
+    const nextUrl = e.target.value;
+    setVideoUrl(nextUrl);
+    if (nextUrl.trim() && uploadedFile) {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+      setPreviewUrl(null);
+      setUploadedFile(null);
+      setUploadError("");
+      setStatus("Switched to Video URL input (removed uploaded video so only one input is active).");
+    }
+  };
+
   // ── Drag & Drop ───────────────────────────────────────────────
   const handleDragOver = (e) => {
     e.preventDefault();
-    setIsDragOver(true);
+    if (!isLoading) {
+      setIsDragOver(true);
+    }
   };
 
   const handleDragLeave = (e) => {
@@ -113,24 +184,111 @@ function App() {
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragOver(false);
+    if (isLoading || isSubmittingRef.current) return;
     const file = e.dataTransfer.files[0];
     processFile(file);
   };
 
-  // ── Generate — 6-Stage Automated Pipeline ───────────────────
+  // ── Generate — Unified Pipeline (YouTube URL OR Direct Upload) ──
   const [isLoading, setIsLoading] = useState(false);
 
-  const startPolling = (taskId) => {
+  const uploadVideoWithProgress = (file, runId) => {
+    return new Promise((resolve, reject) => {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("confirmed_permission", "true");
+
+      const xhr = new XMLHttpRequest();
+      xhrRef.current = xhr;
+      xhr.open("POST", `${BACKEND_URL}/upload`);
+
+      xhr.upload.onprogress = (event) => {
+        if (runId !== activeRunIdRef.current) return;
+        if (event.lengthComputable && event.total > 0) {
+          const pct = Math.min(99, Math.round((event.loaded / event.total) * 100));
+          setProgress(pct);
+          setStatus(`Uploading video... (${pct}%)`);
+        } else {
+          setStatus("Uploading video...");
+        }
+      };
+
+      xhr.upload.onload = () => {
+        if (runId !== activeRunIdRef.current) return;
+        setStage("validating");
+        setProgress(100);
+        setStatus("Validating video...");
+      };
+
+      xhr.onload = () => {
+        if (xhrRef.current === xhr) {
+          xhrRef.current = null;
+        }
+        let payload = {};
+        try {
+          payload = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        } catch {
+          payload = {};
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && payload.status === "success" && payload.filename) {
+          resolve(payload);
+          return;
+        }
+
+        let fallbackErr = "Video upload failed.";
+        if (xhr.status === 403) {
+          fallbackErr = "Permission confirmation is required before uploading.";
+        } else if (xhr.status === 413) {
+          fallbackErr = "Uploaded video exceeds the server file size limit.";
+        } else if (xhr.status === 422) {
+          fallbackErr = "Uploaded file is invalid, corrupted, or shorter than 20 seconds.";
+        } else if (xhr.status >= 500) {
+          fallbackErr = "Server error while processing the uploaded video. Please try again.";
+        }
+
+        const msg = sanitizeServerErrorMessage(payload.detail || payload.reason, fallbackErr);
+        reject(new Error(msg));
+      };
+
+      xhr.onerror = () => {
+        if (xhrRef.current === xhr) {
+          xhrRef.current = null;
+        }
+        reject(new Error("Cannot connect to backend during upload. Please ensure the backend server is reachable."));
+      };
+
+      xhr.onabort = () => {
+        if (xhrRef.current === xhr) {
+          xhrRef.current = null;
+        }
+        reject(new Error("Upload was cancelled."));
+      };
+
+      xhr.send(formData);
+    });
+  };
+
+  const startPolling = (taskId, runId) => {
     stopPolling();
     setActiveTaskId(taskId);
 
     pollTimerRef.current = setInterval(async () => {
+      if (runId !== activeRunIdRef.current) {
+        stopPolling();
+        return;
+      }
+
       try {
         const res = await fetch(`${BACKEND_URL}/process-status/${taskId}`);
         if (!res.ok) {
           throw new Error(`Failed to fetch status (HTTP ${res.status})`);
         }
         const data = await res.json();
+        if (runId !== activeRunIdRef.current) {
+          stopPolling();
+          return;
+        }
 
         setProgress(data.progress || 0);
         setCurrentClip(data.current_clip || 0);
@@ -138,30 +296,39 @@ function App() {
 
         if (data.status === "completed") {
           stopPolling();
+          isSubmittingRef.current = false;
           setIsLoading(false);
           setStage("completed");
           setGeneratedClips(data.clips || []);
-          setStatus(`🎉 Success! All ${data.clips.length} Shorts generated successfully.`);
+          setStatus(`🎉 Completed! All ${data.clips.length} Shorts generated successfully.`);
         } else if (data.status === "failed") {
           stopPolling();
+          isSubmittingRef.current = false;
           setIsLoading(false);
           setStage("error");
           setGeneratedClips(data.clips || []); // preserve any partial clips
-          setStatus(`❌ Processing failed: ${data.error || "Unknown error"}`);
+          setStatus(
+            `❌ Processing failed: ${sanitizeServerErrorMessage(data.error, "Unknown error")}`
+          );
         } else if (data.status === "analyzing_highlights") {
           setStage("analyzing");
-          setStatus("AI analyzing video for top highlight moments & key dialogues...");
+          setStatus("Detecting highlights...");
         } else if (data.status === "processing") {
           setStage("processing");
           setStatus(
-            `Rendering Clip ${data.current_clip} of ${data.total_clips} (${data.progress}% complete)...`
+            `Generating Shorts... (Clip ${data.current_clip} of ${data.total_clips}, ${data.progress}% complete)`
           );
         } else if (data.status === "queued") {
           setStage("processing");
-          setStatus("Job queued. Waiting for sequential worker to start rendering...");
+          setStatus("Preparing AI processing... (queued for worker)");
         }
       } catch (err) {
+        if (runId !== activeRunIdRef.current) {
+          stopPolling();
+          return;
+        }
         stopPolling();
+        isSubmittingRef.current = false;
         setIsLoading(false);
         setStage("error");
         setStatus(`❌ Error checking task status: ${err.message}`);
@@ -170,16 +337,15 @@ function App() {
   };
 
   const handleGenerate = async () => {
-    // If a local file is selected
-    if (uploadedFile) {
-      setStatus(
-        `File "${uploadedFile.name}" selected! Local file processing will be connected next. Please use a YouTube URL for full automated generation.`
-      );
+    if (isLoading || isSubmittingRef.current) {
       return;
     }
 
-    if (!videoUrl.trim()) {
-      setStatus("Please paste a YouTube video link first.");
+    const trimmedUrl = videoUrl.trim();
+    const isUploadMode = Boolean(uploadedFile);
+
+    if (!isUploadMode && !trimmedUrl) {
+      setStatus("Please paste a YouTube link or upload a video file first.");
       return;
     }
 
@@ -188,64 +354,98 @@ function App() {
       return;
     }
 
+    // Lock synchronously to prevent duplicate submissions from rapid double-clicks
+    isSubmittingRef.current = true;
+    const runId = ++activeRunIdRef.current;
+
     // Reset pipeline state
     stopPolling();
+    if (xhrRef.current) {
+      xhrRef.current.abort();
+      xhrRef.current = null;
+    }
     setIsLoading(true);
-    setStage("validating");
-    setStatus("Step 1/4: Validating video URL...");
     setProgress(0);
     setCurrentClip(0);
     setTotalClips(clipCount);
     setGeneratedClips([]);
+    setActiveTaskId(null);
     setVideoErrors({});
+    setUploadError("");
 
     try {
-      // ── Stage 1: Validate URL ───────────────────────────────
-      const valRes = await fetch(`${BACKEND_URL}/validate-url`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: videoUrl.trim() }),
-      });
-      const valData = await valRes.json();
+      let acquiredFilename = null;
 
-      if (!valRes.ok || !valData.valid) {
-        throw new Error(valData.reason || valData.detail || "Invalid video URL.");
+      if (isUploadMode) {
+        // ── Path A: Direct Video File Upload (POST /upload) ─────
+        setStage("uploading");
+        setStatus("Preparing upload...");
+        const uploadData = await uploadVideoWithProgress(uploadedFile, runId);
+        if (runId !== activeRunIdRef.current) return;
+        acquiredFilename = uploadData.filename;
+      } else {
+        // ── Path B: YouTube URL Input (/validate-url -> /download)
+        setStage("validating");
+        setStatus("Validating video URL...");
+
+        const valRes = await fetch(`${BACKEND_URL}/validate-url`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: trimmedUrl }),
+        });
+        const valData = await valRes.json();
+        if (runId !== activeRunIdRef.current) return;
+
+        if (!valRes.ok || !valData.valid) {
+          throw new Error(
+            sanitizeServerErrorMessage(valData.reason || valData.detail, "Invalid video URL.")
+          );
+        }
+        if (valData.platform !== "youtube") {
+          throw new Error("Only YouTube video processing is supported currently.");
+        }
+
+        setStage("downloading");
+        setStatus("Downloading video from YouTube... (this may take a few moments)");
+
+        const dlRes = await fetch(`${BACKEND_URL}/download`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: valData.url,
+            confirmed_permission: true,
+          }),
+        });
+        const dlData = await dlRes.json();
+        if (runId !== activeRunIdRef.current) return;
+
+        if (!dlRes.ok || dlData.status !== "success") {
+          throw new Error(
+            sanitizeServerErrorMessage(dlData.reason || dlData.detail, "Download failed.")
+          );
+        }
+
+        acquiredFilename = dlData.filename;
       }
-      if (valData.platform !== "youtube") {
-        throw new Error("Only YouTube video processing is supported currently.");
-      }
 
-      // ── Stage 2: Download Video ─────────────────────────────
-      setStage("downloading");
-      setStatus("Step 2/4: Downloading video from YouTube... (this may take a few moments)");
-
-      const dlRes = await fetch(`${BACKEND_URL}/download`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: valData.url,
-          confirmed_permission: true,
-        }),
-      });
-      const dlData = await dlRes.json();
-
-      if (!dlRes.ok || dlData.status !== "success") {
-        throw new Error(dlData.reason || dlData.detail || "Download failed.");
-      }
-
-      const downloadedFilename = dlData.filename;
-
-      // ── Stage 3: Inspect Video Info ─────────────────────────
+      // ── Shared Stage 3: Inspect Video Info (/video-info) ────
       setStage("analyzing");
-      setStatus("Step 3/4: Analyzing video length and safe clip limits...");
+      setProgress(0);
+      setStatus("Preparing AI processing...");
 
       const infoRes = await fetch(
-        `${BACKEND_URL}/video-info/${encodeURIComponent(downloadedFilename)}`
+        `${BACKEND_URL}/video-info/${encodeURIComponent(acquiredFilename)}`
       );
       const infoData = await infoRes.json();
+      if (runId !== activeRunIdRef.current) return;
 
       if (!infoRes.ok || !infoData.is_supported) {
-        throw new Error(infoData.message || "Video is not supported for Shorts clipping.");
+        throw new Error(
+          sanitizeServerErrorMessage(
+            infoData.message || infoData.detail,
+            "Video is not supported for Shorts clipping."
+          )
+        );
       }
 
       // Clamp requested clip count to maximum non-overlapping clips
@@ -258,36 +458,43 @@ function App() {
       }
       setTotalClips(targetClipCount);
 
-      // ── Stage 4: Queue Background Processing ───────────────
+      // ── Shared Stage 4: Queue Background AI Processing ──────
       setStage("processing");
-      setStatus(`Step 4/4: Queuing ${targetClipCount} Shorts for generation...`);
+      setStatus("Detecting highlights...");
 
       const procRes = await fetch(`${BACKEND_URL}/process`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          filename: downloadedFilename,
+          filename: acquiredFilename,
           clip_count: targetClipCount,
           clip_duration: 25,
           detection_mode: "ai",
         }),
       });
       const procData = await procRes.json();
+      if (runId !== activeRunIdRef.current) return;
 
       if (!procRes.ok) {
-        throw new Error(procData.detail || "Failed to start background clipping job.");
+        throw new Error(
+          sanitizeServerErrorMessage(procData.detail, "Failed to start background clipping job.")
+        );
       }
 
-      // ── Stage 5: Start Polling Status ───────────────────────
-      startPolling(procData.task_id);
+      // ── Shared Stage 5: Poll Processing Status ──────────────
+      startPolling(procData.task_id, runId);
     } catch (err) {
+      if (runId !== activeRunIdRef.current) return;
       stopPolling();
+      isSubmittingRef.current = false;
       setIsLoading(false);
       setStage("error");
       if (err instanceof TypeError && err.message.includes("fetch")) {
         setStatus("❌ Cannot connect to backend. Please ensure FastAPI is running on port 8000.");
       } else {
-        setStatus(`❌ ${err.message || "An unexpected error occurred."}`);
+        setStatus(
+          `❌ ${sanitizeServerErrorMessage(err.message, "An unexpected error occurred.")}`
+        );
       }
     }
   };
@@ -324,7 +531,8 @@ function App() {
             type="url"
             placeholder="Paste YouTube or Instagram link..."
             value={videoUrl}
-            onChange={(e) => setVideoUrl(e.target.value)}
+            onChange={handleVideoUrlChange}
+            disabled={isLoading}
           />
 
           {/* ── Divider ── */}
@@ -338,13 +546,13 @@ function App() {
           {!uploadedFile ? (
             <div
               className={`upload-zone ${isDragOver ? "drag-over" : ""}`}
-              onClick={() => fileInputRef.current.click()}
+              onClick={() => !isLoading && fileInputRef.current.click()}
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               role="button"
               tabIndex={0}
-              onKeyDown={(e) => e.key === "Enter" && fileInputRef.current.click()}
+              onKeyDown={(e) => e.key === "Enter" && !isLoading && fileInputRef.current.click()}
               aria-label="Upload video file"
             >
               <div className="upload-icon">🎬</div>
@@ -356,6 +564,7 @@ function App() {
                 type="file"
                 accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
                 onChange={handleFileChange}
+                disabled={isLoading}
                 style={{ display: "none" }}
               />
             </div>
@@ -378,7 +587,7 @@ function App() {
                     <p className="file-size">{formatFileSize(uploadedFile.size)}</p>
                   </div>
                 </div>
-                <button className="remove-btn" onClick={handleRemoveFile}>
+                <button className="remove-btn" onClick={handleRemoveFile} disabled={isLoading}>
                   ✕ Remove
                 </button>
               </div>
@@ -435,14 +644,16 @@ function App() {
           <button
             className={`generate-btn ${isLoading ? "loading" : ""}`}
             onClick={handleGenerate}
-            disabled={isLoading || (!uploadedFile && !hasPermission)}
+            disabled={isLoading || !hasPermission}
           >
-            {stage === "validating"
-              ? "⏳ Validating URL..."
+            {stage === "uploading"
+              ? `⏳ Uploading Video (${progress}%)...`
+              : stage === "validating"
+              ? "⏳ Validating Video..."
               : stage === "downloading"
               ? "⏳ Downloading Video..."
               : stage === "analyzing"
-              ? "⏳ Analyzing Video..."
+              ? "⏳ Detecting Highlights..."
               : stage === "processing"
               ? `⏳ Generating Shorts (${progress}%)...`
               : "✨ Generate Shorts"}
@@ -453,11 +664,15 @@ function App() {
             <div className="progress-card">
               <div className="progress-header">
                 <span className="progress-title">
-                  {stage === "downloading"
+                  {stage === "uploading"
+                    ? "📤 Uploading Video..."
+                    : stage === "validating"
+                    ? "🛡️ Validating Video..."
+                    : stage === "downloading"
                     ? "📥 Downloading Video from YouTube..."
                     : stage === "analyzing"
-                    ? "🔍 Analyzing Video Metadata..."
-                    : `🎬 Rendering Clip ${currentClip} of ${totalClips}`}
+                    ? "🧠 Detecting Highlights & Preparing AI..."
+                    : `🎬 Generating Shorts (${currentClip} of ${totalClips})`}
                 </span>
                 <span className="progress-percent">{progress}%</span>
               </div>
@@ -466,7 +681,11 @@ function App() {
                   className="progress-fill"
                   style={{
                     width:
-                      stage === "downloading"
+                      stage === "uploading"
+                        ? `${progress}%`
+                        : stage === "validating"
+                        ? "20%"
+                        : stage === "downloading"
                         ? "15%"
                         : stage === "analyzing"
                         ? "30%"

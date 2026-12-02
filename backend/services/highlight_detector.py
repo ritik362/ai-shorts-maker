@@ -13,6 +13,7 @@ Multi-language Support:
 - Graceful fallback when no speech is present.
 """
 
+import os
 import re
 import uuid
 import shutil
@@ -30,33 +31,90 @@ logger = logging.getLogger(__name__)
 # ── Global Model Singleton (Lazy Loaded & Reused) ────────────────────────────
 _whisper_lock = threading.Lock()
 _whisper_model: Optional[WhisperModel] = None
+_loaded_model_config: Optional[Tuple[str, str, int]] = None
 
-# Base model with INT8 quantization is optimal for 8 GB RAM CPU execution
+# Base model with INT8 quantization is optimal for 8 GB local CPU execution.
+# Environment variables (e.g., WHISPER_MODEL_SIZE=tiny) can override for low-RAM clouds.
 MODEL_SIZE = "base"
 COMPUTE_TYPE = "int8"
 CPU_THREADS = 4
+DEFAULT_AUDIO_EXTRACT_TIMEOUT = 120
+
+
+def get_whisper_model_size() -> str:
+    """Returns configured Whisper model size from env or local default."""
+    return os.getenv("WHISPER_MODEL_SIZE", "").strip() or MODEL_SIZE
+
+
+def get_whisper_compute_type() -> str:
+    """Returns configured Whisper compute type from env or local default."""
+    return os.getenv("WHISPER_COMPUTE_TYPE", "").strip() or COMPUTE_TYPE
+
+
+def get_whisper_cpu_threads() -> int:
+    """Returns configured Whisper CPU threads from env or local default."""
+    raw = os.getenv("WHISPER_CPU_THREADS", "").strip()
+    if not raw:
+        return CPU_THREADS
+    try:
+        return max(1, min(16, int(raw)))
+    except ValueError:
+        logger.warning("Invalid WHISPER_CPU_THREADS='%s'; using default %d.", raw, CPU_THREADS)
+        return CPU_THREADS
+
+
+def get_audio_extract_timeout() -> int:
+    """Returns FFmpeg audio extraction timeout in seconds."""
+    raw = os.getenv("AUDIO_EXTRACT_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_AUDIO_EXTRACT_TIMEOUT
+    try:
+        return max(10, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid AUDIO_EXTRACT_TIMEOUT='%s'; using default %ds.",
+            raw, DEFAULT_AUDIO_EXTRACT_TIMEOUT,
+        )
+        return DEFAULT_AUDIO_EXTRACT_TIMEOUT
+
+
+def get_whisper_config() -> Dict[str, Any]:
+    """Returns non-sensitive active Whisper configuration for diagnostics."""
+    return {
+        "model_size": get_whisper_model_size(),
+        "compute_type": get_whisper_compute_type(),
+        "cpu_threads": get_whisper_cpu_threads(),
+        "audio_extract_timeout_sec": get_audio_extract_timeout(),
+        "model_loaded": _whisper_model is not None,
+    }
 
 
 def get_whisper_model() -> WhisperModel:
     """
     Returns a thread-safe cached instance of the faster-whisper model.
     Loads on-demand on first use and reuses across subsequent calls.
-    Avoids loading multiple models to strictly preserve RAM on 8 GB systems.
+    Avoids loading multiple models to strictly preserve RAM.
     """
-    global _whisper_model
-    if _whisper_model is None:
+    global _whisper_model, _loaded_model_config
+    model_size = get_whisper_model_size()
+    compute_type = get_whisper_compute_type()
+    cpu_threads = get_whisper_cpu_threads()
+    desired_config = (model_size, compute_type, cpu_threads)
+
+    if _whisper_model is None or _loaded_model_config != desired_config:
         with _whisper_lock:
-            if _whisper_model is None:
+            if _whisper_model is None or _loaded_model_config != desired_config:
                 logger.info(
                     "Loading faster-whisper '%s' model (device=cpu, compute_type=%s, threads=%d)...",
-                    MODEL_SIZE, COMPUTE_TYPE, CPU_THREADS,
+                    model_size, compute_type, cpu_threads,
                 )
                 _whisper_model = WhisperModel(
-                    MODEL_SIZE,
+                    model_size,
                     device="cpu",
-                    compute_type=COMPUTE_TYPE,
-                    cpu_threads=CPU_THREADS,
+                    compute_type=compute_type,
+                    cpu_threads=cpu_threads,
                 )
+                _loaded_model_config = desired_config
                 logger.info("faster-whisper model loaded and cached successfully.")
     return _whisper_model
 
@@ -169,7 +227,7 @@ def extract_audio_16k(video_path: Path, output_wav_path: Path) -> bool:
     ]
 
     logger.info("Extracting 16kHz mono audio from %s...", video_path.name)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=get_audio_extract_timeout())
 
     if proc.returncode != 0:
         logger.error("FFmpeg audio extraction failed: %s", proc.stderr.strip()[-300:])

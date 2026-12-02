@@ -1,0 +1,15 @@
+.git
+.github
+frontend
+*.md
+.env
+.env.*
+cookies.txt
+backend/venv
+backend/__pycache__
+backend/**/__pycache__
+backend/.pytest_cache
+backend/downloads/*
+!backend/downloads/.gitkeep
+backend/processed/*
+!backend/processed/.gitkeep

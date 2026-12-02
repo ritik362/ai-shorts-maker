@@ -3,3 +3,4 @@ uvicorn[standard]==0.32.1
 yt-dlp[default,curl-cffi,deno]==2026.11.23
 faster-whisper==1.1.1
 requests>=2.31.0
+python-multipart>=0.0.12

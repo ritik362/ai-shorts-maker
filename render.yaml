@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: ai-shorts-maker-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: WHISPER_MODEL_SIZE
+        value: tiny
+      - key: WHISPER_COMPUTE_TYPE
+        value: int8
+      - key: WHISPER_CPU_THREADS
+        value: "2"
+      - key: FFMPEG_THREADS
+        value: "2"
+      - key: FFMPEG_PRESET
+        value: veryfast
+      - key: FFMPEG_TIMEOUT
+        value: "300"
+      - key: AUDIO_EXTRACT_TIMEOUT
+        value: "120"
+      - key: MAX_UPLOAD_MB
+        value: "150"
+      - key: AUTO_CLEANUP_ENABLED
+        value: "true"
+      - key: SOURCE_VIDEO_TTL_HOURS
+        value: "24"
+      - key: GENERATED_CLIP_TTL_HOURS
+        value: "48"
+      - key: CORS_ORIGINS
+        value: https://ai-shorts-maker-rouge.vercel.app
